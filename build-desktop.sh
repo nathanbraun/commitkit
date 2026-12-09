@@ -5,6 +5,7 @@
 #   ./build-desktop.sh                 # sync + build
 #   ./build-desktop.sh --install       # ...then replace /Applications/CommitKit.app
 #   ./build-desktop.sh --no-pull       # build what's on disk
+#   ./build-desktop.sh --dmg           # ...then a notarized CommitKit .dmg to hand out
 #   ./build-desktop.sh --env-from Nathans-Mac-mini.local   # scp the .env over ssh
 #
 # The desktop's .env is gitignored. Sources, first match wins per key:
@@ -12,6 +13,11 @@
 #   2. --env-from HOST: copies that host's commitkit-desktop/.env first
 #   3. Railway (server service): GOOGLE_DESKTOP_CLIENT_ID, GOOGLE_DESKTOP_CLIENT_SECRET,
 #      STRIPE_PUBLISHABLE_KEY (needs `railway login` + `railway link` in this dir)
+#
+# --dmg needs the Developer ID cert and notarization credentials stored once as
+# a keychain profile (an app-specific password from account.apple.com):
+#   xcrun notarytool store-credentials commitkit-notary --apple-id <id> --team-id P6R38BY35Y
+# NOTARY_PROFILE names a different profile.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,13 +30,14 @@ REPOS="commitkit-desktop commitkit-eval commitkit-rules commitkit-data commitkit
 EXTRA_REPOS="commitkit-cli"
 
 ORIG_ARGS=("$@")
-PULL=1 INSTALL=0 ENV_FROM="" EXT_CHANGED=0
+PULL=1 INSTALL=0 DMG=0 ENV_FROM="" EXT_CHANGED=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-pull) PULL=0 ;;
     --install) INSTALL=1 ;;
+    --dmg) DMG=1 ;;
     --env-from) ENV_FROM="${2:?--env-from needs a host}"; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
   shift
@@ -181,6 +188,16 @@ else
   warn "Screen Recording / Accessibility grants won't survive rebuilds. For a stable"
   warn "identity: export the Developer ID Application cert (+ key) as .p12 from a Mac that has it."
   export APPLE_SIGNING_IDENTITY="-"
+  if [ "$DMG" = 1 ]; then die "--dmg needs the Developer ID cert: an ad-hoc build can't be notarized"; fi
+fi
+
+NOTARY_PROFILE="${NOTARY_PROFILE:-commitkit-notary}"
+if [ "$DMG" = 1 ]; then
+  # Fail now, not after a ten-minute build.
+  xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 \
+    || die "no working notarization profile '$NOTARY_PROFILE'. Create it once:
+  xcrun notarytool store-credentials $NOTARY_PROFILE --apple-id <your Apple ID> --team-id P6R38BY35Y"
+  echo "notarization profile: $NOTARY_PROFILE"
 fi
 
 # --- build -----------------------------------------------------------------
@@ -194,6 +211,63 @@ bold "Building CommitKit.app (first build compiles everything: ~5-10 min)"
 APP="$DESKTOP/src-tauri/target/release/bundle/macos/CommitKit.app"
 [ -d "$APP" ] || die "build finished but $APP is missing"
 echo "built: $APP"
+
+# --- dmg -------------------------------------------------------------------
+# Notarize twice: the app (so a ticket can be stapled to it and it opens
+# offline once copied out), then the disk image that carries it. Tauri's own
+# dmg bundler drives Finder by AppleScript; hdiutil needs nothing.
+notarize() { # <file to submit>
+  local out id status
+  out="$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)" \
+    || die "notarytool couldn't submit $1"
+  id="$(printf '%s' "$out" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))')"
+  status="$(printf '%s' "$out" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("status",""))')"
+  if [ "$status" != "Accepted" ]; then
+    [ -n "$id" ] && xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" >&2 || true
+    die "notarization of $(basename "$1") came back '$status' (log above)"
+  fi
+  echo "notarized: $(basename "$1") ($id)"
+}
+
+if [ "$DMG" = 1 ]; then
+  bold "Checking signatures"
+  codesign --verify --deep --strict "$APP" || die "$APP doesn't verify"
+  for bin in "$APP/Contents/MacOS/"* "$APP/Contents/Resources/bin/commitkit-monitor"; do
+    # Into a variable first: under pipefail, grep -q closing the pipe early
+    # fails the pipeline even when it matched.
+    sig="$(codesign -dv "$bin" 2>&1 || true)"
+    case "$sig" in *"(runtime)"*) ;; *) die "$bin isn't signed with the hardened runtime; notarization would refuse it" ;; esac
+  done
+
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+  version="$(python3 -c "import json; print(json.load(open('$DESKTOP/src-tauri/tauri.conf.json'))['version'])")"
+  OUT_DIR="$DESKTOP/src-tauri/target/release/bundle/dmg"
+  DMG_PATH="$OUT_DIR/CommitKit-$version-$(uname -m).dmg"
+  mkdir -p "$OUT_DIR"
+
+  bold "Notarizing CommitKit.app (usually a few minutes)"
+  ditto -c -k --keepParent "$APP" "$WORK/CommitKit.zip"
+  notarize "$WORK/CommitKit.zip"
+  xcrun stapler staple "$APP"
+
+  bold "Building the disk image"
+  mkdir "$WORK/dmg"
+  ditto "$APP" "$WORK/dmg/CommitKit.app"
+  ln -s /Applications "$WORK/dmg/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create -quiet -volname CommitKit -srcfolder "$WORK/dmg" -format UDZO "$DMG_PATH"
+  codesign --sign "$identity" --timestamp "$DMG_PATH"
+
+  bold "Notarizing the disk image"
+  notarize "$DMG_PATH"
+  xcrun stapler staple "$DMG_PATH"
+
+  # What Gatekeeper will say on someone else's Mac.
+  spctl --assess --type open --context context:primary-signature -v "$DMG_PATH" 2>&1 | sed 's/^/  /'
+  spctl --assess --type execute -v "$APP" 2>&1 | sed 's/^/  /'
+  echo "dmg: $DMG_PATH (this Mac's chip only: $(uname -m))"
+fi
 
 # --- install ---------------------------------------------------------------
 if [ "$INSTALL" = 1 ]; then
@@ -212,8 +286,9 @@ else
 fi
 
 # --- browser extensions ----------------------------------------------------
-# They're loaded unpacked from the monitor repo, outside the .app; Chrome
-# doesn't notice changed files on its own.
+# Loaded unpacked; Chrome doesn't notice changed files on its own. The app
+# also carries a copy for people without the repo (~/.commitkit/extension/chrome,
+# refreshed each time the app starts; Home's banner has the steps).
 EXT="$ROOT/commitkit-monitor/chrome-extension"
 if [ "$EXT_CHANGED" = 1 ]; then
   bold "Browser extension changed"
