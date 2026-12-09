@@ -178,7 +178,7 @@ commitkit-desktop ──depends on──> commitkit-eval   (local Cargo path: ..
 commitkit-desktop ──depends on──> commitkit-rules  (local Cargo path: ../../commitkit-rules)
 commitkit-desktop ──depends on──> commitkit-data   (local Cargo path: ../../commitkit-data)
 commitkit-desktop ──bundles──> commitkit-monitor   (built in build.rs, bundled as Tauri resource)
-commitkit-desktop ──reads from──> commitkit-monitor's SQLite DB (~/.proof-of-work-monitor/activity.db)
+commitkit-desktop ──reads from──> commitkit-monitor's SQLite DB (~/.commitkit/monitor/activity.db)
 
 commitkit-cli ──depends on──> commitkit-eval   (local Cargo path: ../commitkit-eval)
 commitkit-cli ──depends on──> commitkit-rules  (local Cargo path: ../commitkit-rules)
@@ -270,7 +270,7 @@ When a timer was *legitimately completed* but failed because of a bug or unfair 
 ## Data Storage Locations (macOS)
 
 - `~/Library/Application Support/CommitKit/commitkit.db` — commitkit-desktop SQLite
-- `~/.proof-of-work-monitor/activity.db` — commitkit-monitor SQLite (read by commitkit-desktop)
+- `~/.commitkit/monitor/activity.db` — commitkit-monitor SQLite (read by commitkit-desktop)
 - `~/.commitkit/bin/commitkit-monitor` — installed monitor daemon binary
 - `~/Library/LaunchAgents/com.commitkit.monitor.plist` — monitor launchd service
 - `~/.commitkit/timer.lock` — cross-process flock; only one CommitKit timer (CLI or desktop) runs at a time on a given machine. Auto-released on process exit. See `commitkit-data/src/lock.rs`.
