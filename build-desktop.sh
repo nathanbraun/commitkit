@@ -5,7 +5,8 @@
 #   ./build-desktop.sh                 # sync + build
 #   ./build-desktop.sh --install       # ...then replace /Applications/CommitKit.app
 #   ./build-desktop.sh --no-pull       # build what's on disk
-#   ./build-desktop.sh --dmg           # ...then a notarized CommitKit .dmg to hand out
+#   ./build-desktop.sh --dmg           # ...then a notarized CommitKit .dmg, published to commitkit.com
+#   ./build-desktop.sh --dmg --no-publish   # ...the .dmg, kept on this Mac
 #   ./build-desktop.sh --env-from Nathans-Mac-mini.local   # scp the .env over ssh
 #
 # The desktop's .env is gitignored. Sources, first match wins per key:
@@ -17,7 +18,9 @@
 # --dmg needs the Developer ID cert and notarization credentials stored once as
 # a keychain profile (an app-specific password from account.apple.com):
 #   xcrun notarytool store-credentials commitkit-notary --apple-id <id> --team-id P6R38BY35Y
-# NOTARY_PROFILE names a different profile.
+# NOTARY_PROFILE names a different profile. The .dmg is then published as the
+# download on commitkit.com by commitkit-site/deploy.sh (an unlisted link; needs
+# `netlify login` on this Mac).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,14 +33,15 @@ REPOS="commitkit-desktop commitkit-eval commitkit-rules commitkit-data commitkit
 EXTRA_REPOS="commitkit-cli"
 
 ORIG_ARGS=("$@")
-PULL=1 INSTALL=0 DMG=0 ENV_FROM="" EXT_CHANGED=0
+PULL=1 INSTALL=0 DMG=0 PUBLISH=1 ENV_FROM="" EXT_CHANGED=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-pull) PULL=0 ;;
     --install) INSTALL=1 ;;
     --dmg) DMG=1 ;;
+    --no-publish) PUBLISH=0 ;;
     --env-from) ENV_FROM="${2:?--env-from needs a host}"; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
   shift
@@ -121,6 +125,8 @@ if [ "$PULL" = 1 ]; then
     exec "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
   fi
   for r in $REPOS $EXTRA_REPOS; do sync_repo "$r"; done
+  # Only --dmg needs the site: its deploy script publishes the download.
+  if [ "$DMG" = 1 ] && [ "$PUBLISH" = 1 ]; then sync_repo commitkit-site; fi
 else
   for r in $REPOS; do [ -d "$ROOT/$r" ] || die "$r missing and --no-pull given"; done
 fi
@@ -267,6 +273,18 @@ if [ "$DMG" = 1 ]; then
   spctl --assess --type open --context context:primary-signature -v "$DMG_PATH" 2>&1 | sed 's/^/  /'
   spctl --assess --type execute -v "$APP" 2>&1 | sed 's/^/  /'
   echo "dmg: $DMG_PATH (this Mac's chip only: $(uname -m))"
+
+  # The site's deploy script uploads it and prints the link. A failure here
+  # leaves the .dmg built, so say how to retry instead of stopping.
+  if [ "$PUBLISH" = 1 ]; then
+    bold "Publishing the disk image to commitkit.com"
+    SITE_DEPLOY="$ROOT/commitkit-site/deploy.sh"
+    if [ ! -x "$SITE_DEPLOY" ]; then
+      warn "commitkit-site isn't here, so the .dmg was not published (clone it, then: commitkit-site/deploy.sh --dmg \"$DMG_PATH\")"
+    elif ! "$SITE_DEPLOY" --dmg "$DMG_PATH"; then
+      warn "publishing failed; the download on commitkit.com is unchanged. Retry: \"$SITE_DEPLOY\" --dmg \"$DMG_PATH\""
+    fi
+  fi
 fi
 
 # --- install ---------------------------------------------------------------
